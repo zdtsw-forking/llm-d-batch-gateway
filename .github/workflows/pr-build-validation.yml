@@ -1,0 +1,169 @@
+name: PR Build Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+      - 'release-*'
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+  workflow_dispatch:
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-relevant-changes:
+    name: Check Relevant Changes
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.decide.outputs.relevant }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether build inputs changed
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          relevant='^\.tekton/'
+          relevant+='|^docker/Dockerfile\.(apiserver|processor|gc)(\.konflux)?$'
+          relevant+='|^\.dockerignore$|^go\.(mod|sum)$'
+          relevant+='|^(cmd/apiserver|cmd/batch-processor|cmd/batch-gc|internal|pkg)/'
+          relevant+='|^\.github/workflows/pr-build-validation\.yml$'
+          relevant+='|^scripts/validate-build\.sh$'
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed_file="$(mktemp)"
+          trap 'rm -f "$changed_file"' EXIT
+          git diff --no-renames --name-only -z \
+            "origin/${BASE_REF}...HEAD" > "$changed_file"
+          status=0
+          grep -Ezq -- "$relevant" "$changed_file" || status=$?
+          case "$status" in
+            0) result=true ;;
+            1) result=false ;;
+            *)
+              echo "ERROR: relevance check failed with grep status $status" >&2
+              exit 1
+              ;;
+          esac
+          echo "relevant=$result" >> "$GITHUB_OUTPUT"
+
+  build-apiserver:
+    name: Build API Server Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: check-relevant-changes
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate image
+        run: ./scripts/validate-build.sh apiserver pr
+
+  build-processor:
+    name: Build Processor Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: check-relevant-changes
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate image
+        run: ./scripts/validate-build.sh processor pr
+
+  build-gc:
+    name: Build Garbage Collector Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: check-relevant-changes
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate image
+        run: ./scripts/validate-build.sh gc pr
+
+  summary:
+    name: Build Validation Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - check-relevant-changes
+      - build-apiserver
+      - build-processor
+      - build-gc
+    steps:
+      - name: Check all required jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS"
+          gate=$(jq -r '."check-relevant-changes".result' <<< "$NEEDS")
+          if [[ "$gate" != "success" ]]; then
+            echo "ERROR: check-relevant-changes result was '$gate'" >&2
+            exit 1
+          fi
+          relevant=$(jq -r \
+            '."check-relevant-changes".outputs.relevant' <<< "$NEEDS")
+          if [[ "$relevant" == "false" ]]; then
+            bad=$(jq -r '
+              to_entries[]
+              | select(.key != "check-relevant-changes" and .key != "summary")
+              | select(.value.result != "skipped")
+              | "\(.key)=\(.value.result)"
+            ' <<< "$NEEDS")
+          else
+            bad=$(jq -r '
+              to_entries[]
+              | select(.key != "check-relevant-changes" and .key != "summary")
+              | select(.value.result != "success")
+              | "\(.key)=\(.value.result)"
+            ' <<< "$NEEDS")
+          fi
+          if [[ -n "$bad" ]]; then
+            echo "ERROR: unexpected job results:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "PASS: all validation jobs accounted for (relevant=$relevant)"
